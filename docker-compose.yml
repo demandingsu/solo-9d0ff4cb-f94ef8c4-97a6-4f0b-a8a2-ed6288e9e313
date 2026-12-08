@@ -1,0 +1,15 @@
+services:
+  api:
+    build: .
+    image: night-school-guidance:1.0.0
+    container_name: night-school-guidance
+    ports:
+      - "8000:8000"
+    environment:
+      APP_DB_PATH: /data/app.db
+    volumes:
+      - guidance-data:/data
+    restart: unless-stopped
+
+volumes:
+  guidance-data:
