@@ -2,10 +2,10 @@
 """夜校调课到课指引服务 —— FastAPI 入口。"""
 from __future__ import annotations
 
+import sqlite3
+from contextlib import asynccontextmanager
 from datetime import date
 from typing import Optional
-
-from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -104,13 +104,23 @@ def publish(payload: PublishRequest):
             },
         )
 
-    # 3. 核对通过，事务化整组替换生效数据
-    database.replace_active_set(payload.schedules, numbered)
+    # 3. 核对通过，事务化整组替换生效数据；返回本次提交后的生效版本号
+    try:
+        applied_version = database.replace_active_set(payload.schedules, numbered)
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "storage_unavailable",
+                "message": f"生效库写入失败，本次发布未生效：{exc}",
+            },
+        )
     return PublishResponse(
         status="published",
         ok=True,
         total_sessions=total,
         applied=True,
+        applied_version=applied_version,
         problem=None,
         sessions=sessions,
     )
@@ -129,14 +139,13 @@ def get_guidance(
     course: str = Query(..., min_length=1, description="课程"),
     date: date = Query(..., alias="date", description="查询日期，含首尾语义"),
 ) -> GuidanceView:
-    version = database.get_active_version()
-    if version == 0:
+    status, view = database.lookup_guidance(campus, course, date)
+    if status == database.LOOKUP_NO_ACTIVE_DATA:
         _error(
             404,
             "no_active_data",
             "尚无生效的课表与指引，请先通过 /api/publish 发布",
         )
-    view = database.lookup_guidance(campus, course, date)
     if view is None:
         _error(
             404,

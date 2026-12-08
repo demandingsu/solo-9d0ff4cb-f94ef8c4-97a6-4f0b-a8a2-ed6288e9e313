@@ -90,5 +90,8 @@ class PublishResponse(BaseModel):
     ok: bool
     total_sessions: int
     applied: bool = Field(..., description="是否已写入生效库（校验未通过时为 false）")
+    applied_version: Optional[int] = Field(
+        default=None, description="本次提交后的生效版本号；未写库时为 null"
+    )
     problem: Optional[Problem] = None
     sessions: List[dict] = Field(default_factory=list)

@@ -116,4 +116,118 @@ s, b = call("GET", "/health")
 show("健康检查（版本仍为 2）", s, b)
 assert b["active_version"] == 2
 
+# 8. 并发发布：两笔核对通过的发布同时提交，都应成功、版本各加一，最后一笔生效
+OLD_SET = json.loads(json.dumps(GOOD))
+OLD_SET["schedules"] = [
+    {"campus": "朝阳校区", "course": "成人英语",
+     "start_date": "2026-12-07", "end_date": "2026-12-13",
+     "weekdays": [1], "suspended_dates": []}
+]
+OLD_SET["guidance"] = [
+    {"no": "OLD1", "campus": "朝阳校区", "course": "成人英语",
+     "start_date": "2026-12-07", "end_date": "2026-12-13", "instruction": "周一 302"}
+]
+NEW_SET = json.loads(json.dumps(GOOD))
+NEW_SET["schedules"] = [
+    {"campus": "朝阳校区", "course": "成人英语",
+     "start_date": "2026-12-07", "end_date": "2026-12-13",
+     "weekdays": [6], "suspended_dates": []}
+]
+NEW_SET["guidance"] = [
+    {"no": "NEW2", "campus": "朝阳校区", "course": "成人英语",
+     "start_date": "2026-12-07", "end_date": "2026-12-13", "instruction": "周六补课 305"}
+]
+
+
+def publish_concurrently(*bodies):
+    """用线程同时发起多笔发布，返回各自 (status, body)。"""
+    import threading
+
+    results = [None] * len(bodies)
+    barrier = threading.Barrier(len(bodies))
+
+    def worker(i, body):
+        barrier.wait(timeout=10)
+        results[i] = call("POST", "/api/publish", body)
+
+    threads = [threading.Thread(target=worker, args=(i, b))
+               for i, b in enumerate(bodies)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    return results
+
+
+# 先把库清成一套只有周一的旧课表
+s, b = call("POST", "/api/publish", OLD_SET)
+assert s == 200, b
+base = b["applied_version"]
+
+results = publish_concurrently(OLD_SET, NEW_SET)
+for i, (st, body) in enumerate(results):
+    show(f"并发发布 #{i}（应 200，版本各加一）", st, body)
+assert all(st == 200 for st, _ in results), results
+got = sorted(body["applied_version"] for _, body in results)
+assert got == [base + 1, base + 2], got
+
+winner_idx = max(range(len(results)),
+                 key=lambda i: results[i][1]["applied_version"])
+s, b = call("GET", "/health")
+show(f"健康检查（应等于最后提交 #{winner_idx} 的版本）", s, b)
+assert b["active_version"] == results[winner_idx][1]["applied_version"]
+
+# 最后提交的一套生效：新课表下周一没课、拿不到周一单；旧课表下周一是 OLD1
+s, b = call("GET", "/api/guidance?campus=朝阳校区&course=成人英语&date=2026-12-07")
+if winner_idx == 1:
+    show("最后一套是新课表：周一应 404 no_class", s, b)
+    assert s == 404 and b["detail"]["code"] == "no_class"
+    s, b = call("GET", "/api/guidance?campus=朝阳校区&course=成人英语&date=2026-12-12")
+    show("最后一套是新课表：周六取 NEW2", s, b)
+    assert b["guidance_no"] == "NEW2"
+else:
+    show("最后一套是旧课表：周一取 OLD1", s, b)
+    assert b["guidance_no"] == "OLD1"
+    s, b = call("GET", "/api/guidance?campus=朝阳校区&course=成人英语&date=2026-12-12")
+    show("最后一套是旧课表：周六应 404 no_class", s, b)
+    assert s == 404 and b["detail"]["code"] == "no_class"
+
+# 9. 调课与查单交错：并发查周一，同时在新旧课表之间反复发布，
+#    结果只能是旧指引（周一 302）或 404，绝不能拿到周六指引
+import threading
+import time
+
+stop = threading.Event()
+bad = []
+
+
+def query_loop():
+    while not stop.is_set():
+        st, body = call(
+            "GET", "/api/guidance?campus=朝阳校区&course=成人英语&date=2026-12-07")
+        if st == 200:
+            if "周六" in body["instruction"] or "305" in body["instruction"]:
+                bad.append(body)
+        elif st != 404 or body["detail"]["code"] != "no_class":
+            bad.append(body)
+
+
+threads = [threading.Thread(target=query_loop) for _ in range(3)]
+for t in threads:
+    t.start()
+try:
+    for i in range(20):
+        assert call("POST", "/api/publish", NEW_SET if i % 2 else OLD_SET)[0] == 200
+        time.sleep(0.02)
+finally:
+    stop.set()
+    for t in threads:
+        t.join(timeout=10)
+show("调课发布交错查询周一（不得出现周六指引）", 200, {"bad_results": bad})
+assert bad == []
+
+s, b = call("GET", "/health")
+show("健康检查（最终版本）", s, b)
+assert b["active_version"] == base + 22
+
 print("ALL E2E CHECKS PASSED")

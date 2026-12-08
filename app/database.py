@@ -1,5 +1,16 @@
 # -*- coding: utf-8 -*-
-"""SQLite 存储：只保存当前生效的一套课表与指引，整组事务化替换。"""
+"""SQLite 存储：只保存当前生效的一套课表与指引，整组事务化替换。
+
+并发约定（两处关键修复都落在这里）：
+
+1. 查询用**一个读事务快照**：版本号、课表、指引在同一次快照里读完，发布提交
+   不会插在三次读取中间，前台不会看到“旧课表 + 新指引”的撕裂数据。
+2. 发布用 ``BEGIN IMMEDIATE`` **先拿写锁再读版本号**：并发的两笔发布在数据库
+   写入串行化，各自都提交成功且版本号各加一，最后提交的一套生效。版本号在
+   事务内计算，写入失败回滚时既不占版本号也不动原生效数据。
+3. 库文件用 WAL 模式：读事务持有快照期间，发布者仍可正常写入，新课表发布
+   不必等一整笔前台查单结束。
+"""
 from __future__ import annotations
 
 import json
@@ -7,12 +18,15 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .models import GuidanceEntry, GuidanceView, ScheduleEntry
 from .services import match_guidance
 
 DB_PATH = os.environ.get("APP_DB_PATH", "/data/app.db")
+
+# 并发写时等待对方事务提交的上限（毫秒）；库可正常写入时保证第二笔也能成功
+BUSY_TIMEOUT_MS = 30000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -46,38 +60,75 @@ CREATE INDEX IF NOT EXISTS idx_guide_lookup
     ON guidance (campus, course, start_date, end_date);
 """
 
+# lookup_guidance 的三种结果
+LOOKUP_OK = "ok"
+LOOKUP_NO_ACTIVE_DATA = "no_active_data"
+LOOKUP_NO_CLASS = "no_class"
+
 
 def _dumps(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
 def _connect(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """打开一个自动提交模式的连接；事务由 ``_transaction`` 显式控制。
+
+    ``isolation_level=None`` 很关键：Python sqlite3 的旧式事务模式只为写语句
+    隐式开事务，SELECT 之间没有快照隔离，正是撕裂读的根因。
+    """
     path = db_path or DB_PATH
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(
+        path,
+        timeout=BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     return conn
 
 
 @contextmanager
-def get_conn(db_path: Optional[str] = None):
-    conn = _connect(db_path)
+def _transaction(conn: sqlite3.Connection, immediate: bool = False):
+    """显式事务。读事务给出稳定快照；写事务用 IMMEDIATE 提前拿写锁。"""
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
         raise
+
+
+@contextmanager
+def get_conn(db_path: Optional[str] = None, *, immediate: bool = False):
+    conn = _connect(db_path)
+    try:
+        with _transaction(conn, immediate=immediate):
+            yield conn
     finally:
         conn.close()
 
 
 def init_db(db_path: Optional[str] = None) -> None:
-    with get_conn(db_path) as conn:
+    conn = _connect(db_path)
+    try:
+        # WAL：读写不互相阻塞；模式持久化在库文件上（旧库打开后即切换）
+        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if str(mode).lower() != "wal":
+            raise sqlite3.OperationalError(
+                f"无法将数据库切换到 WAL 模式（当前 {mode}），"
+                "发布将阻塞查单"
+            )
         conn.executescript(_SCHEMA)
+    finally:
+        conn.close()
 
 
 def _current_version(conn: sqlite3.Connection) -> int:
@@ -97,10 +148,12 @@ def replace_active_set(
 ) -> int:
     """事务化整组替换生效数据。
 
-    所有写入在同一个事务里完成：任一步失败则回滚，原生效数据原样保留。
+    先 ``BEGIN IMMEDIATE`` 拿写锁，再在**同一事务内**读旧版本号并计算新版本号：
+    并发发布被串行化，每成功提交一笔版本号恰好 +1，最后提交的一套生效。
+    任一步写入失败则整个事务回滚，版本号不前进、原生效数据原样保留。
     返回新版本号。
     """
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         old_version = _current_version(conn)
         new_version = old_version + 1
         now = datetime.now(timezone.utc).isoformat()
@@ -160,9 +213,11 @@ def replace_active_set(
         return new_version
 
 
-def _load_schedules(conn: sqlite3.Connection) -> List[ScheduleEntry]:
+def _load_schedules(
+    conn: sqlite3.Connection, version: int
+) -> List[ScheduleEntry]:
     rows = conn.execute(
-        "SELECT * FROM schedules ORDER BY id"
+        "SELECT * FROM schedules WHERE version = ? ORDER BY id", (version,)
     ).fetchall()
     out: List[ScheduleEntry] = []
     for r in rows:
@@ -182,8 +237,12 @@ def _load_schedules(conn: sqlite3.Connection) -> List[ScheduleEntry]:
     return out
 
 
-def _load_guidance(conn: sqlite3.Connection) -> List[GuidanceEntry]:
-    rows = conn.execute("SELECT * FROM guidance ORDER BY id").fetchall()
+def _load_guidance(
+    conn: sqlite3.Connection, version: int
+) -> List[GuidanceEntry]:
+    rows = conn.execute(
+        "SELECT * FROM guidance WHERE version = ? ORDER BY id", (version,)
+    ).fetchall()
     return [
         GuidanceEntry(
             no=r["no"],
@@ -199,9 +258,10 @@ def _load_guidance(conn: sqlite3.Connection) -> List[GuidanceEntry]:
 
 def load_active_set(
     db_path: Optional[str] = None,
-) -> tuple[List[ScheduleEntry], List[GuidanceEntry], int]:
+) -> Tuple[List[ScheduleEntry], List[GuidanceEntry], int]:
     with get_conn(db_path) as conn:
-        return _load_schedules(conn), _load_guidance(conn), _current_version(conn)
+        version = _current_version(conn)
+        return _load_schedules(conn, version), _load_guidance(conn, version), version
 
 
 def _is_class_day(
@@ -224,29 +284,32 @@ def _is_class_day(
 
 def lookup_guidance(
     campus: str, course: str, day: date, db_path: Optional[str] = None
-) -> Optional[GuidanceView]:
-    """前台按校区、课程、日期取指引。
+) -> Tuple[str, Optional[GuidanceView]]:
+    """前台按校区、课程、日期取指引，返回 ``(状态, 结果)``。
 
-    - 没有生效数据：返回 None，由路由层报 no_active_data
-    - 该日期未实际开课：返回 None，由路由层报 no_class
-    - 已核对生效的数据保证恰好命中一条，返回该指引
+    版本号、课表、指引在**同一个读事务快照**里读取，判定是否开课和选取指引
+    都基于同一套已提交数据，不会读到发布中的半套数据。
+
+    - 没有生效数据：``LOOKUP_NO_ACTIVE_DATA``
+    - 该日期未实际开课：``LOOKUP_NO_CLASS``
+    - 已核对生效的数据保证恰好命中一条，返回 ``LOOKUP_OK`` 与该指引
     """
     with get_conn(db_path) as conn:
         version = _current_version(conn)
         if version == 0:
-            return None
-        schedules = _load_schedules(conn)
-        guidance = _load_guidance(conn)
+            return LOOKUP_NO_ACTIVE_DATA, None
+        schedules = _load_schedules(conn, version)
+        guidance = _load_guidance(conn, version)
 
     if not _is_class_day(schedules, campus, course, day):
-        return None
+        return LOOKUP_NO_CLASS, None
 
     hits = match_guidance(campus, course, day, guidance)
-    # 生效数据经过整表核对，理论上恰好一条；做防御性处理
+    # 生效数据经过整表核对，理论上恰好一条；防御性处理时按未开课处理
     if len(hits) != 1:
-        return None
+        return LOOKUP_NO_CLASS, None
     g = hits[0]
-    return GuidanceView(
+    return LOOKUP_OK, GuidanceView(
         campus=campus,
         course=course,
         date=day,
